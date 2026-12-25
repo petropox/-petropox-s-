@@ -1,0 +1,197 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidTask(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.seqId is int && data.seqId >= 1 && data.seqId <= 1000000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.dueIso is string && data.dueIso.size() <= 64 &&
+        data.done is bool &&
+        data.reminded is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidNote(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 200 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidEvent(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.startIso is string && data.startIso.size() <= 64 &&
+        data.endIso is string && data.endIso.size() <= 64 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidLog(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 200 &&
+        data.dateKey is string && data.dateKey.size() == 10 &&
+        data.timeLabel is string && data.timeLabel.size() <= 32 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.role in ['user', 'assistant'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 4000 &&
+        data.actionSummaries is list && data.actionSummaries.size() <= 12 &&
+        (data.actionSummaries.size() == 0 || data.actionSummaries[0] is string) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidPendingEmail(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.to is string && data.to.size() >= 1 && data.to.size() <= 200 &&
+        data.subject is string && data.subject.size() <= 200 &&
+        data.body is string && data.body.size() <= 4000 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.nextTaskId is int && data.nextTaskId >= 1 && data.nextTaskId <= 1000000 &&
+        data.reportHour is int && data.reportHour >= 0 && data.reportHour <= 23 &&
+        data.macroUrl is string && data.macroUrl.size() <= 500 &&
+        (data.macroUrl.size() == 0 || data.macroUrl.matches('^https://.*')) &&
+        data.dailyReportEnabled is bool &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId}/tasks/{taskId} {
+      allow get: if isOwner(userId) && isValidId(taskId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(taskId) &&
+        incoming().keys().hasAll(['userId', 'seqId', 'title', 'dueIso', 'done', 'reminded', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'seqId', 'title', 'dueIso', 'done', 'reminded', 'createdAt', 'updatedAt']) &&
+        isValidTask(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(taskId) &&
+        isValidTask(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().seqId == existing().seqId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'dueIso', 'done', 'reminded', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(taskId);
+    }
+
+    match /users/{userId}/notes/{noteId} {
+      allow get: if isOwner(userId) && isValidId(noteId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(noteId) &&
+        incoming().keys().hasAll(['userId', 'text', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'text', 'createdAt']) &&
+        isValidNote(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(noteId) &&
+        isValidNote(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['text']);
+      allow delete: if isOwner(userId) && isValidId(noteId);
+    }
+
+    match /users/{userId}/events/{eventId} {
+      allow get: if isOwner(userId) && isValidId(eventId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(eventId) &&
+        incoming().keys().hasAll(['userId', 'title', 'startIso', 'endIso', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'title', 'startIso', 'endIso', 'createdAt']) &&
+        isValidEvent(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(eventId) &&
+        isValidEvent(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'startIso', 'endIso']);
+      allow delete: if isOwner(userId) && isValidId(eventId);
+    }
+
+    match /users/{userId}/logs/{logId} {
+      allow get: if isOwner(userId) && isValidId(logId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(logId) &&
+        incoming().keys().hasAll(['userId', 'message', 'dateKey', 'timeLabel', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'message', 'dateKey', 'timeLabel', 'createdAt']) &&
+        isValidLog(incoming(), userId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(logId);
+    }
+
+    match /users/{userId}/messages/{messageId} {
+      allow get: if isOwner(userId) && isValidId(messageId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(messageId) &&
+        incoming().keys().hasAll(['userId', 'role', 'text', 'actionSummaries', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'role', 'text', 'actionSummaries', 'createdAt']) &&
+        isValidMessage(incoming(), userId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(messageId);
+    }
+
+    match /users/{userId}/pending_email/current {
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        incoming().keys().hasAll(['userId', 'to', 'subject', 'body', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'to', 'subject', 'body', 'createdAt']) &&
+        isValidPendingEmail(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidPendingEmail(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['to', 'subject', 'body', 'createdAt']);
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/settings/preferences {
+      allow get: if isOwner(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        incoming().keys().hasAll(['userId', 'nextTaskId', 'reportHour', 'macroUrl', 'dailyReportEnabled', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'nextTaskId', 'reportHour', 'macroUrl', 'dailyReportEnabled', 'updatedAt']) &&
+        isValidPreferences(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidPreferences(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['nextTaskId', 'reportHour', 'macroUrl', 'dailyReportEnabled', 'updatedAt']);
+      allow delete: if false;
+    }
+  }
+}
