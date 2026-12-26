@@ -40,10 +40,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,7 +52,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -63,25 +60,16 @@ import com.example.assistant.ReminderNotifier
 import com.example.data.KarpardazRepository
 import com.example.data.TehranTime
 import com.example.data.UiState
-import com.example.firebase.configureAppCheck
 import com.example.ui.KarpardazViewModel
-import com.example.ui.auth.AuthScreen
-import com.example.ui.auth.signOut
 import com.example.ui.screens.AssistantScreen
 import com.example.ui.screens.ReportScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TasksNotesScreen
 import com.example.ui.theme.KarpardazTheme
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
         setContent {
@@ -106,45 +94,21 @@ private enum class AppDestination(
 
 @Composable
 private fun AppContent() {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-        }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
-    }
-
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
-    } else {
-        key(user.uid) {
-            KarpardazMainShell(
-                uid = user.uid,
-                userName = user.displayName.orEmpty(),
-                userEmail = user.email.orEmpty(),
-                onSignedOut = { currentUser = null }
-            )
-        }
-    }
+    KarpardazMainShell(
+        userName = "کاربر کارپرداز",
+        userEmail = "حساب محلی روی همین گوشی"
+    )
 }
 
 @Composable
 private fun KarpardazMainShell(
-    uid: String,
     userName: String,
-    userEmail: String,
-    onSignedOut: () -> Unit
+    userEmail: String
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
 
     val viewModel: KarpardazViewModel = viewModel(
-        key = uid,
         factory = viewModelFactory {
             initializer {
                 KarpardazViewModel(
@@ -315,14 +279,7 @@ private fun KarpardazMainShell(
                             userEmail = userEmail,
                             preferences = preferences,
                             onSavePreferences = viewModel::saveSettings,
-                            onTestPhoneCommand = viewModel::testPhoneCommand,
-                            onSignOut = {
-                                signOut(
-                                    credentialManager = credentialManager,
-                                    scope = scope,
-                                    onSignOutComplete = onSignedOut
-                                )
-                            }
+                            onTestPhoneCommand = viewModel::testPhoneCommand
                         )
                     }
                 }

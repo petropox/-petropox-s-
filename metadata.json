@@ -2,5 +2,5 @@
   "name": "کارپرداز",
   "description": "دستیار شخصی و کارپرداز هوشمند فارسی با مدیریت کارها، یادداشت‌ها، تقویم، ایمیل با تایید، یادآوری و فرمان‌های گوشی",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
