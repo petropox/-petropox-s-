@@ -1,642 +1,494 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
-import com.example.firebase.OperationType
-import com.example.firebase.handleFirestoreError
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.snapshots
-import kotlinx.coroutines.CancellationException
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
 
-class KarpardazRepository(private val db: FirebaseFirestore) {
+/**
+ * On-device storage for Karpardaz. All data stays in private SharedPreferences
+ * on this phone; nothing is sent anywhere except the text of assistant requests
+ * to the Gemini API.
+ */
+class KarpardazRepository(context: Context) {
 
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val auth = Firebase.auth
+    private val mutex = Mutex()
 
-    private fun requireUserId(): String {
-        return auth.currentUser?.uid
-            ?: throw IllegalStateException("ابتدا باید با حساب گوگل وارد شوید.")
+    private val tasksFlow = MutableStateFlow(loadTasks())
+    private val notesFlow = MutableStateFlow(loadNotes())
+    private val eventsFlow = MutableStateFlow(loadEvents())
+    private val logsFlow = MutableStateFlow(loadLogs())
+    private val messagesFlow = MutableStateFlow(loadMessages())
+    private val pendingEmailFlow = MutableStateFlow(loadPendingEmail())
+    private val preferencesFlow = MutableStateFlow(loadPreferences())
+
+    fun observeTasks(): Flow<List<TaskItem>> = tasksFlow
+    fun observeNotes(): Flow<List<NoteItem>> = notesFlow
+    fun observeEvents(): Flow<List<CalendarEventItem>> = eventsFlow
+    fun observeLogs(): Flow<List<ActivityLogItem>> = logsFlow
+    fun observeMessages(): Flow<List<ChatMessageItem>> = messagesFlow
+    fun observePendingEmail(): Flow<PendingEmailDraft?> = pendingEmailFlow
+    fun observePreferences(): StateFlow<UserPreferences> = preferencesFlow
+
+    private fun newId(): String = UUID.randomUUID().toString()
+
+    // ---------- Serialization helpers ----------
+
+    private fun loadArray(key: String): JSONArray {
+        val raw = prefs.getString(key, null) ?: return JSONArray()
+        return try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            JSONArray()
+        }
     }
 
-    private fun userDoc(uid: String) = db.collection("users").document(uid)
+    private fun persistArray(key: String, array: JSONArray) {
+        prefs.edit().putString(key, array.toString()).apply()
+    }
 
-    fun observeTasks(): Flow<List<TaskItem>> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/tasks"
-        emitAll(
-            userDoc(uid).collection("tasks")
-                .orderBy("seqId", Query.Direction.DESCENDING)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        TaskItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    private fun loadTasks(): List<TaskItem> = loadArray(KEY_TASKS).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    TaskItem(
+                        id = o.optString("id"),
+                        seqId = o.optLong("seqId", 1L),
+                        title = o.optString("title"),
+                        dueIso = o.optString("dueIso"),
+                        done = o.optBoolean("done", false),
+                        reminded = o.optBoolean("reminded", false),
+                        createdAt = o.optLongOrNull("createdAt"),
+                        updatedAt = o.optLongOrNull("updatedAt")
                     )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+                )
+            }
+        }.sortedByDescending { it.seqId }
     }
 
-    fun observeNotes(): Flow<List<NoteItem>> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/notes"
-        emitAll(
-            userDoc(uid).collection("notes")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(30)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        NoteItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    private fun taskToJson(task: TaskItem): JSONObject = JSONObject().apply {
+        put("id", task.id)
+        put("seqId", task.seqId)
+        put("title", task.title)
+        put("dueIso", task.dueIso)
+        put("done", task.done)
+        put("reminded", task.reminded)
+        put("createdAt", task.createdAt ?: System.currentTimeMillis())
+        put("updatedAt", task.updatedAt ?: System.currentTimeMillis())
+    }
+
+    private fun persistTasks(tasks: List<TaskItem>) {
+        tasksFlow.value = tasks.sortedByDescending { it.seqId }
+        persistArray(KEY_TASKS, JSONArray().apply { tasksFlow.value.forEach { put(taskToJson(it)) } })
+    }
+
+    private fun loadNotes(): List<NoteItem> = loadArray(KEY_NOTES).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    NoteItem(
+                        id = o.optString("id"),
+                        text = o.optString("text"),
+                        createdAt = o.optLongOrNull("createdAt")
                     )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+                )
+            }
+        }.sortedByDescending { it.createdAt ?: 0L }
     }
 
-    fun observeEvents(): Flow<List<CalendarEventItem>> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/events"
-        emitAll(
-            userDoc(uid).collection("events")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(30)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        CalendarEventItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    private fun noteToJson(note: NoteItem): JSONObject = JSONObject().apply {
+        put("id", note.id)
+        put("text", note.text)
+        put("createdAt", note.createdAt ?: System.currentTimeMillis())
+    }
+
+    private fun loadEvents(): List<CalendarEventItem> = loadArray(KEY_EVENTS).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    CalendarEventItem(
+                        id = o.optString("id"),
+                        title = o.optString("title"),
+                        startIso = o.optString("startIso"),
+                        endIso = o.optString("endIso"),
+                        createdAt = o.optLongOrNull("createdAt")
                     )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+                )
+            }
+        }.sortedByDescending { it.createdAt ?: 0L }
     }
 
-    fun observeLogs(): Flow<List<ActivityLogItem>> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/logs"
-        emitAll(
-            userDoc(uid).collection("logs")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(40)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        ActivityLogItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    private fun eventToJson(event: CalendarEventItem): JSONObject = JSONObject().apply {
+        put("id", event.id)
+        put("title", event.title)
+        put("startIso", event.startIso)
+        put("endIso", event.endIso)
+        put("createdAt", event.createdAt ?: System.currentTimeMillis())
+    }
+
+    private fun loadLogs(): List<ActivityLogItem> = loadArray(KEY_LOGS).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    ActivityLogItem(
+                        id = o.optString("id"),
+                        message = o.optString("message"),
+                        dateKey = o.optString("dateKey"),
+                        timeLabel = o.optString("timeLabel"),
+                        createdAt = o.optLongOrNull("createdAt")
                     )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+                )
+            }
+        }.sortedByDescending { it.createdAt ?: 0L }.take(MAX_LOGS)
     }
 
-    fun observeMessages(): Flow<List<ChatMessageItem>> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/messages"
-        emitAll(
-            userDoc(uid).collection("messages")
-                .orderBy("createdAt", Query.Direction.ASCENDING)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        ChatMessageItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    private fun logToJson(log: ActivityLogItem): JSONObject = JSONObject().apply {
+        put("id", log.id)
+        put("message", log.message)
+        put("dateKey", log.dateKey)
+        put("timeLabel", log.timeLabel)
+        put("createdAt", log.createdAt ?: System.currentTimeMillis())
+    }
+
+    private fun loadMessages(): List<ChatMessageItem> = loadArray(KEY_MESSAGES).let { arr ->
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val summaries = mutableListOf<String>()
+                o.optJSONArray("actionSummaries")?.let { s ->
+                    for (j in 0 until s.length()) {
+                        summaries.add(s.optString(j))
+                    }
+                }
+                add(
+                    ChatMessageItem(
+                        id = o.optString("id"),
+                        role = o.optString("role", "user"),
+                        text = o.optString("text"),
+                        actionSummaries = summaries,
+                        createdAt = o.optLongOrNull("createdAt")
                     )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+                )
+            }
+        }.sortedBy { it.createdAt ?: 0L }
     }
 
-    fun observePendingEmail(): Flow<PendingEmailDraft?> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/pending_email/current"
-        emitAll(
-            userDoc(uid).collection("pending_email").document("current")
-                .snapshots()
-                .map { snap ->
-                    if (!snap.exists()) null
-                    else snap.toObject(
-                        PendingEmailDraft::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.GET, path)
-                    }
-                    throw error
-                }
-        )
+    private fun messageToJson(msg: ChatMessageItem): JSONObject = JSONObject().apply {
+        put("id", msg.id)
+        put("role", msg.role)
+        put("text", msg.text)
+        put("actionSummaries", JSONArray(msg.actionSummaries))
+        put("createdAt", msg.createdAt ?: System.currentTimeMillis())
     }
 
-    fun observePreferences(): Flow<UserPreferences> = flow {
-        val uid = requireUserId()
-        val path = "users/$uid/settings/preferences"
-        emitAll(
-            userDoc(uid).collection("settings").document("preferences")
-                .snapshots()
-                .map { snap ->
-                    if (!snap.exists()) {
-                        UserPreferences(userId = uid)
-                    } else {
-                        snap.toObject(
-                            UserPreferences::class.java,
-                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                        ) ?: UserPreferences(userId = uid)
-                    }
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val ex = firestoreError ?: (error as? Exception)
-                    if (ex != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(ex, OperationType.GET, path)
-                    }
-                    throw error
-                }
-        )
+    private fun loadPendingEmail(): PendingEmailDraft? {
+        val raw = prefs.getString(KEY_PENDING_EMAIL, null) ?: return null
+        return try {
+            val o = JSONObject(raw)
+            PendingEmailDraft(
+                to = o.optString("to"),
+                subject = o.optString("subject"),
+                body = o.optString("body"),
+                createdAt = o.optLongOrNull("createdAt")
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    suspend fun addTask(title: String, dueIso: String): Result<Long> {
+    private fun loadPreferences(): UserPreferences {
+        val raw = prefs.getString(KEY_PREFERENCES, null) ?: return UserPreferences()
+        return try {
+            val o = JSONObject(raw)
+            UserPreferences(
+                nextTaskId = o.optLong("nextTaskId", 1L).coerceAtLeast(1L),
+                reportHour = o.optLong("reportHour", 21L).coerceIn(0L, 23L),
+                macroUrl = o.optString("macroUrl"),
+                dailyReportEnabled = o.optBoolean("dailyReportEnabled", true),
+                geminiApiKey = o.optString("geminiApiKey"),
+                updatedAt = o.optLongOrNull("updatedAt")
+            )
+        } catch (_: Exception) {
+            UserPreferences()
+        }
+    }
+
+    private fun persistPreferences(p: UserPreferences) {
+        val clean = p.copy(
+            nextTaskId = p.nextTaskId.coerceAtLeast(1L),
+            reportHour = p.reportHour.coerceIn(0L, 23L),
+            updatedAt = System.currentTimeMillis()
+        )
+        preferencesFlow.value = clean
+        prefs.edit()
+            .putString(
+                KEY_PREFERENCES,
+                JSONObject().apply {
+                    put("nextTaskId", clean.nextTaskId)
+                    put("reportHour", clean.reportHour)
+                    put("macroUrl", clean.macroUrl)
+                    put("dailyReportEnabled", clean.dailyReportEnabled)
+                    put("geminiApiKey", clean.geminiApiKey)
+                    put("updatedAt", clean.updatedAt ?: System.currentTimeMillis())
+                }.toString()
+            )
+            .apply()
+    }
+
+    // ---------- Tasks ----------
+
+    suspend fun addTask(title: String, dueIso: String): Result<Long> = mutex.withLock {
         val cleanTitle = title.trim().take(200)
         val cleanDue = dueIso.trim().take(64)
         if (cleanTitle.isEmpty()) {
             return Result.failure(IllegalArgumentException("عنوان کار نمی‌تواند خالی باشد."))
         }
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tasks"
-        return try {
-            val uid = requireUserId()
-            val prefsRef = userDoc(uid).collection("settings").document("preferences")
-            val taskRef = userDoc(uid).collection("tasks").document()
-            docPath = taskRef.path
-
-            val assignedSeqId = db.runTransaction { transaction ->
-                val prefsSnap = transaction.get(prefsRef)
-                val currentNext = if (prefsSnap.exists()) {
-                    ((prefsSnap.data?.get("nextTaskId") as? Number)?.toLong() ?: 1L).coerceAtLeast(1L)
-                } else {
-                    1L
-                }
-                val nextValue = (currentNext + 1L).coerceAtMost(1_000_000L)
-                if (prefsSnap.exists()) {
-                    transaction.update(
-                        prefsRef,
-                        mapOf(
-                            "nextTaskId" to nextValue,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                } else {
-                    transaction.set(
-                        prefsRef,
-                        mapOf(
-                            "userId" to uid,
-                            "nextTaskId" to nextValue,
-                            "reportHour" to 21L,
-                            "macroUrl" to "",
-                            "dailyReportEnabled" to true,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-                transaction.set(
-                    taskRef,
-                    mapOf(
-                        "userId" to uid,
-                        "seqId" to currentNext,
-                        "title" to cleanTitle,
-                        "dueIso" to cleanDue,
-                        "done" to false,
-                        "reminded" to false,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                currentNext
-            }.await()
-
-            Result.success(assignedSeqId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        val prefsNow = preferencesFlow.value
+        val seqId = prefsNow.nextTaskId.coerceAtLeast(1L)
+        val now = System.currentTimeMillis()
+        val task = TaskItem(
+            id = newId(),
+            seqId = seqId,
+            title = cleanTitle,
+            dueIso = cleanDue,
+            done = false,
+            reminded = false,
+            createdAt = now,
+            updatedAt = now
+        )
+        persistTasks(listOf(task) + tasksFlow.value)
+        persistPreferences(prefsNow.copy(nextTaskId = (seqId + 1L).coerceAtMost(1_000_000L)))
+        Result.success(seqId)
     }
 
-    suspend fun setTaskDone(task: TaskItem, done: Boolean): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tasks/${task.id}"
-        return try {
-            val uid = requireUserId()
-            require(task.id.isNotBlank()) { "شناسه کار نامعتبر است." }
-            val docRef = userDoc(uid).collection("tasks").document(task.id)
-            docPath = docRef.path
-            docRef.update(
-                mapOf(
-                    "done" to done,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            if (done) {
-                addLog("انجام شد: ${task.title}")
+    suspend fun setTaskDone(task: TaskItem, done: Boolean): Result<Unit> = mutex.withLock {
+        if (task.id.isBlank()) return Result.failure(IllegalArgumentException("شناسه کار نامعتبر است."))
+        val current = tasksFlow.value
+        val target = current.firstOrNull { it.id == task.id }
+            ?: return Result.failure(IllegalStateException("کار مورد نظر پیدا نشد."))
+        val updated = target.copy(done = done, updatedAt = System.currentTimeMillis())
+        persistTasks(current.map { if (it.id == target.id) updated else it })
+        if (done) {
+            appendLog("انجام شد: ${target.title}")
+        }
+        Result.success(Unit)
+    }
+
+    suspend fun markTaskReminded(taskId: String): Result<Unit> = mutex.withLock {
+        val current = tasksFlow.value
+        val target = current.firstOrNull { it.id == taskId }
+            ?: return Result.failure(IllegalStateException("کار مورد نظر پیدا نشد."))
+        persistTasks(
+            current.map {
+                if (it.id == target.id) it.copy(reminded = true, updatedAt = System.currentTimeMillis()) else it
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
-        }
+        )
+        Result.success(Unit)
     }
 
-    suspend fun markTaskReminded(taskId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tasks/$taskId"
-        return try {
-            val uid = requireUserId()
-            val docRef = userDoc(uid).collection("tasks").document(taskId)
-            docPath = docRef.path
-            docRef.update(
-                mapOf(
-                    "reminded" to true,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
-        }
+    suspend fun deleteTask(taskId: String): Result<Unit> = mutex.withLock {
+        persistTasks(tasksFlow.value.filterNot { it.id == taskId })
+        Result.success(Unit)
     }
 
-    suspend fun deleteTask(taskId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tasks/$taskId"
-        return try {
-            val uid = requireUserId()
-            val docRef = userDoc(uid).collection("tasks").document(taskId)
-            docPath = docRef.path
-            docRef.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun purgeCompletedTasks(completedTasks: List<TaskItem>): Result<Int> {
+    suspend fun purgeCompletedTasks(completedTasks: List<TaskItem>): Result<Int> = mutex.withLock {
         if (completedTasks.isEmpty()) return Result.success(0)
-        val uid = try {
-            requireUserId()
-        } catch (e: Exception) {
-            return Result.failure(e)
-        }
-        val path = "users/$uid/tasks"
-        return try {
-            val batch = db.batch()
-            completedTasks.forEach { task ->
-                if (task.id.isNotBlank()) {
-                    batch.delete(userDoc(uid).collection("tasks").document(task.id))
-                }
-            }
-            batch.commit().await()
-            Result.success(completedTasks.size)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
-        }
+        val ids = completedTasks.map { it.id }.filter { it.isNotBlank() }.toSet()
+        val remaining = tasksFlow.value.filterNot { it.id in ids }
+        val removed = tasksFlow.value.size - remaining.size
+        persistTasks(remaining)
+        Result.success(removed)
     }
 
-    suspend fun addNote(text: String): Result<Unit> {
+    // ---------- Notes ----------
+
+    suspend fun addNote(text: String): Result<Unit> = mutex.withLock {
         val clean = text.trim().take(200)
         if (clean.isEmpty()) return Result.failure(IllegalArgumentException("متن یادداشت خالی است."))
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/notes"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("notes").document()
-            docPath = ref.path
-            ref.set(
-                mapOf(
-                    "userId" to uid,
-                    "text" to clean,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        val note = NoteItem(id = newId(), text = clean, createdAt = System.currentTimeMillis())
+        val updated = (listOf(note) + notesFlow.value).take(MAX_NOTES)
+        notesFlow.value = updated
+        persistArray(KEY_NOTES, JSONArray().apply { updated.forEach { put(noteToJson(it)) } })
+        Result.success(Unit)
     }
 
-    suspend fun deleteNote(noteId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/notes/$noteId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("notes").document(noteId)
-            docPath = ref.path
-            ref.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
+    suspend fun deleteNote(noteId: String): Result<Unit> = mutex.withLock {
+        val updated = notesFlow.value.filterNot { it.id == noteId }
+        notesFlow.value = updated
+        persistArray(KEY_NOTES, JSONArray().apply { updated.forEach { put(noteToJson(it)) } })
+        Result.success(Unit)
     }
 
-    suspend fun addEvent(title: String, startIso: String, endIso: String): Result<Unit> {
+    // ---------- Calendar events ----------
+
+    suspend fun addEvent(title: String, startIso: String, endIso: String): Result<Unit> = mutex.withLock {
         val cleanTitle = title.trim().take(200)
         if (cleanTitle.isEmpty()) return Result.failure(IllegalArgumentException("عنوان رویداد خالی است."))
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/events"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("events").document()
-            docPath = ref.path
-            ref.set(
-                mapOf(
-                    "userId" to uid,
-                    "title" to cleanTitle,
-                    "startIso" to startIso.trim().take(64),
-                    "endIso" to endIso.trim().take(64),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            addLog("رویداد: $cleanTitle")
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        val event = CalendarEventItem(
+            id = newId(),
+            title = cleanTitle,
+            startIso = startIso.trim().take(64),
+            endIso = endIso.trim().take(64),
+            createdAt = System.currentTimeMillis()
+        )
+        val updated = (listOf(event) + eventsFlow.value).take(MAX_EVENTS)
+        eventsFlow.value = updated
+        persistArray(KEY_EVENTS, JSONArray().apply { updated.forEach { put(eventToJson(it)) } })
+        appendLog("رویداد: $cleanTitle")
+        Result.success(Unit)
     }
 
-    suspend fun deleteEvent(eventId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/events/$eventId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("events").document(eventId)
-            docPath = ref.path
-            ref.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
+    suspend fun deleteEvent(eventId: String): Result<Unit> = mutex.withLock {
+        val updated = eventsFlow.value.filterNot { it.id == eventId }
+        eventsFlow.value = updated
+        persistArray(KEY_EVENTS, JSONArray().apply { updated.forEach { put(eventToJson(it)) } })
+        Result.success(Unit)
     }
 
-    suspend fun addLog(message: String): Result<Unit> {
+    // ---------- Activity log ----------
+
+    private fun appendLog(message: String) {
         val clean = message.trim().take(200)
-        if (clean.isEmpty()) return Result.success(Unit)
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/logs"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("logs").document()
-            docPath = ref.path
-            ref.set(
-                mapOf(
-                    "userId" to uid,
-                    "message" to clean,
-                    "dateKey" to TehranTime.todayKey(),
-                    "timeLabel" to TehranTime.currentTimeLabel(),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        if (clean.isEmpty()) return
+        val log = ActivityLogItem(
+            id = newId(),
+            message = clean,
+            dateKey = TehranTime.todayKey(),
+            timeLabel = TehranTime.currentTimeLabel(),
+            createdAt = System.currentTimeMillis()
+        )
+        val updated = (listOf(log) + logsFlow.value).take(MAX_LOGS)
+        logsFlow.value = updated
+        persistArray(KEY_LOGS, JSONArray().apply { updated.forEach { put(logToJson(it)) } })
     }
+
+    suspend fun addLog(message: String): Result<Unit> = mutex.withLock {
+        appendLog(message)
+        Result.success(Unit)
+    }
+
+    // ---------- Chat messages ----------
 
     suspend fun addMessage(
         role: String,
         text: String,
         actionSummaries: List<String> = emptyList()
-    ): Result<Unit> {
+    ): Result<Unit> = mutex.withLock {
         val safeRole = if (role == "assistant") "assistant" else "user"
         val cleanText = text.trim().take(4000)
         if (cleanText.isEmpty()) return Result.success(Unit)
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/messages"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("messages").document()
-            docPath = ref.path
-            ref.set(
-                mapOf(
-                    "userId" to uid,
-                    "role" to safeRole,
-                    "text" to cleanText,
-                    "actionSummaries" to actionSummaries.take(12),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        val msg = ChatMessageItem(
+            id = newId(),
+            role = safeRole,
+            text = cleanText,
+            actionSummaries = actionSummaries.take(12),
+            createdAt = System.currentTimeMillis()
+        )
+        val updated = (messagesFlow.value + msg).takeLast(MAX_MESSAGES)
+        messagesFlow.value = updated
+        persistArray(KEY_MESSAGES, JSONArray().apply { updated.forEach { put(messageToJson(it)) } })
+        Result.success(Unit)
     }
 
-    suspend fun clearMessages(messages: List<ChatMessageItem>): Result<Unit> {
-        if (messages.isEmpty()) return Result.success(Unit)
-        val uid = try {
-            requireUserId()
-        } catch (e: Exception) {
-            return Result.failure(e)
-        }
-        val path = "users/$uid/messages"
-        return try {
-            val batch = db.batch()
-            messages.forEach { msg ->
-                if (msg.id.isNotBlank()) {
-                    batch.delete(userDoc(uid).collection("messages").document(msg.id))
-                }
-            }
-            batch.commit().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
-        }
+    suspend fun clearMessages(messages: List<ChatMessageItem>): Result<Unit> = mutex.withLock {
+        val ids = messages.map { it.id }.filter { it.isNotBlank() }.toSet()
+        val updated = if (ids.isEmpty()) emptyList() else messagesFlow.value.filterNot { it.id in ids }
+        messagesFlow.value = updated
+        persistArray(KEY_MESSAGES, JSONArray().apply { updated.forEach { put(messageToJson(it)) } })
+        Result.success(Unit)
     }
 
-    suspend fun savePendingEmail(to: String, subject: String, body: String): Result<Unit> {
+    // ---------- Pending email ----------
+
+    suspend fun savePendingEmail(to: String, subject: String, body: String): Result<Unit> = mutex.withLock {
         val cleanTo = to.trim().take(200)
         if (cleanTo.isEmpty()) return Result.failure(IllegalArgumentException("گیرنده ایمیل مشخص نیست."))
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/pending_email/current"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("pending_email").document("current")
-            docPath = ref.path
-            ref.set(
-                mapOf(
-                    "userId" to uid,
-                    "to" to cleanTo,
-                    "subject" to subject.trim().take(200),
-                    "body" to body.trim().take(4000),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docPath)
-            Result.failure(e)
-        }
+        val draft = PendingEmailDraft(
+            to = cleanTo,
+            subject = subject.trim().take(200),
+            body = body.trim().take(4000),
+            createdAt = System.currentTimeMillis()
+        )
+        pendingEmailFlow.value = draft
+        prefs.edit()
+            .putString(
+                KEY_PENDING_EMAIL,
+                JSONObject().apply {
+                    put("to", draft.to)
+                    put("subject", draft.subject)
+                    put("body", draft.body)
+                    put("createdAt", draft.createdAt ?: System.currentTimeMillis())
+                }.toString()
+            )
+            .apply()
+        Result.success(Unit)
     }
 
-    suspend fun clearPendingEmail(): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/pending_email/current"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("pending_email").document("current")
-            docPath = ref.path
-            ref.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
+    suspend fun clearPendingEmail(): Result<Unit> = mutex.withLock {
+        pendingEmailFlow.value = null
+        prefs.edit().remove(KEY_PENDING_EMAIL).apply()
+        Result.success(Unit)
     }
+
+    // ---------- Preferences ----------
 
     suspend fun savePreferences(
         reportHour: Int,
         macroUrl: String,
         dailyReportEnabled: Boolean,
+        geminiApiKey: String,
         currentNextTaskId: Long
-    ): Result<Unit> {
+    ): Result<Unit> = mutex.withLock {
         val cleanUrl = macroUrl.trim().take(500)
         if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("https://")) {
             return Result.failure(IllegalArgumentException("آدرس Webhook باید با https:// شروع شود."))
         }
-        val safeHour = reportHour.coerceIn(0, 23).toLong()
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/settings/preferences"
+        persistPreferences(
+            preferencesFlow.value.copy(
+                nextTaskId = currentNextTaskId.coerceAtLeast(1L),
+                reportHour = reportHour.coerceIn(0, 23).toLong(),
+                macroUrl = cleanUrl,
+                dailyReportEnabled = dailyReportEnabled,
+                geminiApiKey = geminiApiKey.trim()
+            )
+        )
+        Result.success(Unit)
+    }
+
+    private fun JSONObject.optLongOrNull(name: String): Long? {
+        if (!has(name) || isNull(name)) return null
         return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("settings").document("preferences")
-            docPath = ref.path
-            val snap = ref.get().await()
-            if (snap.exists()) {
-                ref.update(
-                    mapOf(
-                        "reportHour" to safeHour,
-                        "macroUrl" to cleanUrl,
-                        "dailyReportEnabled" to dailyReportEnabled,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                ref.set(
-                    mapOf(
-                        "userId" to uid,
-                        "nextTaskId" to currentNextTaskId.coerceAtLeast(1L),
-                        "reportHour" to safeHour,
-                        "macroUrl" to cleanUrl,
-                        "dailyReportEnabled" to dailyReportEnabled,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docPath)
-            Result.failure(e)
+            optLong(name)
+        } catch (_: Exception) {
+            null
         }
+    }
+
+    private companion object {
+        const val PREFS_NAME = "karpardaz_local_store"
+        const val KEY_TASKS = "tasks"
+        const val KEY_NOTES = "notes"
+        const val KEY_EVENTS = "events"
+        const val KEY_LOGS = "logs"
+        const val KEY_MESSAGES = "messages"
+        const val KEY_PENDING_EMAIL = "pending_email"
+        const val KEY_PREFERENCES = "preferences"
+        const val MAX_NOTES = 100
+        const val MAX_EVENTS = 100
+        const val MAX_LOGS = 100
+        const val MAX_MESSAGES = 200
     }
 }

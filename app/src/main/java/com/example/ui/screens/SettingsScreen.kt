@@ -19,12 +19,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Remove
@@ -65,9 +65,8 @@ fun SettingsScreen(
     userName: String,
     userEmail: String,
     preferences: UserPreferences,
-    onSavePreferences: (Int, String, Boolean) -> Unit,
+    onSavePreferences: (Int, String, Boolean, String) -> Unit,
     onTestPhoneCommand: (String, String) -> Unit,
-    onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -75,12 +74,19 @@ fun SettingsScreen(
     var reportHour by remember { mutableIntStateOf(preferences.reportHour.toInt().coerceIn(0, 23)) }
     var macroUrl by remember { mutableStateOf(preferences.macroUrl) }
     var dailyEnabled by remember { mutableStateOf(preferences.dailyReportEnabled) }
+    var apiKey by remember { mutableStateOf(preferences.geminiApiKey) }
     var guideExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(preferences.reportHour, preferences.macroUrl, preferences.dailyReportEnabled) {
+    LaunchedEffect(
+        preferences.reportHour,
+        preferences.macroUrl,
+        preferences.dailyReportEnabled,
+        preferences.geminiApiKey
+    ) {
         reportHour = preferences.reportHour.toInt().coerceIn(0, 23)
         macroUrl = preferences.macroUrl
         dailyEnabled = preferences.dailyReportEnabled
+        apiKey = preferences.geminiApiKey
     }
 
     LazyColumn(
@@ -129,16 +135,6 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    IconButton(
-                        onClick = onSignOut,
-                        modifier = Modifier.testTag("sign_out_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Logout,
-                            contentDescription = "خروج از حساب",
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
                 }
             }
         }
@@ -155,6 +151,26 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    Text(
+                        text = "کلید هوش مصنوعی (Gemini API)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("کلید Gemini API") },
+                        placeholder = { Text("AIza...") },
+                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                        supportingText = {
+                            Text("این کلید رایگان را از aistudio.google.com/app/apikey بگیرید. کلید فقط روی همین گوشی ذخیره می‌شود.")
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_api_key_input")
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     Text(
                         text = "تنظیمات گزارش و MacroDroid",
                         style = MaterialTheme.typography.titleMedium,
@@ -221,7 +237,7 @@ fun SettingsScreen(
                             .testTag("macro_url_input")
                     )
                     Button(
-                        onClick = { onSavePreferences(reportHour, macroUrl, dailyEnabled) },
+                        onClick = { onSavePreferences(reportHour, macroUrl, dailyEnabled, apiKey) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()

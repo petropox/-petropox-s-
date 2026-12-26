@@ -7,101 +7,43 @@ import com.example.data.ChatMessageItem
 import com.example.data.NoteItem
 import com.example.data.TaskItem
 import com.example.data.TehranTime
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiAssistant"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val PRIMARY_MODEL = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+class GeminiApiException(
+    message: String,
+    val httpCode: Int = 0,
+    val transient: Boolean = false
+) : Exception(message)
 
 class GeminiAssistantService {
 
-    private val actionSchema = Schema.obj(
-        properties = mapOf(
-            "type" to Schema.enumeration(
-                values = listOf("add_task", "done_task", "add_note", "add_event", "email", "phone"),
-                description = "نوع اکشن مجاز"
-            ),
-            "title" to Schema.string(description = "عنوان کار یا رویداد", nullable = true),
-            "due" to Schema.string(description = "زمان سررسید با فرمت ISO8601 و +03:30 یا خالی", nullable = true),
-            "id" to Schema.integer(description = "شماره کار برای done_task", nullable = true),
-            "text" to Schema.string(description = "متن یادداشت کوتاه", nullable = true),
-            "start" to Schema.string(description = "شروع رویداد ISO8601 با +03:30", nullable = true),
-            "end" to Schema.string(description = "پایان رویداد ISO8601 با +03:30", nullable = true),
-            "to" to Schema.string(description = "آدرس ایمیل گیرنده", nullable = true),
-            "subject" to Schema.string(description = "موضوع ایمیل", nullable = true),
-            "body" to Schema.string(description = "متن ایمیل", nullable = true),
-            "command" to Schema.string(description = "یکی از notify یا say یا open_app", nullable = true),
-            "value" to Schema.string(description = "مقدار فرمان گوشی", nullable = true)
-        ),
-        optionalProperties = listOf(
-            "title", "due", "id", "text", "start", "end",
-            "to", "subject", "body", "command", "value"
-        )
-    )
+    private val primaryClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .build()
 
-    private val planSchema = Schema.obj(
-        properties = mapOf(
-            "reply" to Schema.string(description = "پاسخ کوتاه، دقیق و فارسی به کاربر"),
-            "actions" to Schema.array(
-                items = actionSchema,
-                description = "لیست اکشن‌های اجرایی"
-            )
-        )
-    )
-
-    private fun buildGenerationConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = planSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
-    private val primaryModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = buildGenerationConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackModel: GenerativeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = buildGenerationConfig(ThinkingLevel.MINIMAL)
-        )
-    }
+    private val fallbackClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .callTimeout(35, TimeUnit.SECONDS)
+        .build()
 
     private fun buildSystemPrompt(
         openTasks: List<TaskItem>,
@@ -137,47 +79,103 @@ class GeminiAssistantService {
             - اگر اطلاعاتی کم است (مثلاً آدرس ایمیل یا زمان دقیق)، کوتاه بپرس.
             - آدرس ایمیل را هرگز حدس نزن.
             - برای ایمیل، فقط پیش‌نویس بساز؛ ارسال بدون تایید کاربر انجام نمی‌شود.
+            - پاسخ نهایی فقط یک شیء JSON باشد و هیچ متن اضافه‌ای نداشته باشد.
         """.trimIndent()
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+    private fun buildRequestBody(prompt: String): String = JSONObject().apply {
+        put(
+            "contents",
+            JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                }
+            )
+        )
+        put(
+            "generationConfig",
+            JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("maxOutputTokens", 4096)
+                put("temperature", 0.2)
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
+        )
+    }.toString()
 
-    private suspend fun <T> runWithFallback(
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+    private fun callModel(
+        client: OkHttpClient,
+        model: String,
+        apiKey: String,
+        prompt: String
+    ): String {
+        val request = Request.Builder()
+            .url("$API_BASE/$model:generateContent")
+            .header("x-goog-api-key", apiKey)
+            .post(buildRequestBody(prompt).toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val bodyText = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val apiMessage = try {
+                    JSONObject(bodyText).optJSONObject("error")?.optString("message").orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                val code = response.code
+                val transient = code == 429 || code == 500 || code == 503 || code == 504
+                val message = when (code) {
+                    400 -> "درخواست به هوش مصنوعی نامعتبر بود. ${apiMessage.take(200)}".trim()
+                    401, 403 -> "کلید Gemini API نامعتبر است یا دسترسی ندارد. کلید را در تنظیمات بررسی کنید."
+                    429 -> "سهمیه یا محدودیت درخواست Gemini پر شده است. کمی بعد دوباره تلاش کنید."
+                    else -> "خطای هوش مصنوعی (HTTP $code). ${apiMessage.take(200)}".trim()
+                }
+                throw GeminiApiException(message, code, transient)
+            }
+
+            val root = try {
+                JSONObject(bodyText)
+            } catch (e: Exception) {
+                throw GeminiApiException("پاسخ نامعتبر از هوش مصنوعی دریافت شد.")
+            }
+
+            val candidates = root.optJSONArray("candidates")
+            if (candidates == null || candidates.length() == 0) {
+                val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+                val reasonText = if (blockReason.isNotBlank()) " (دلیل: $blockReason)" else ""
+                throw GeminiApiException("پاسخ هوش مصنوعی خالی بود$reasonText")
+            }
+            val parts = candidates.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            val text = buildString {
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val partText = parts.optJSONObject(i)?.optString("text").orEmpty()
+                        if (partText.isNotEmpty()) append(partText)
+                    }
+                }
+            }
+            if (text.isBlank()) {
+                throw GeminiApiException("پاسخ خالی از هوش مصنوعی دریافت شد.")
+            }
+            return text
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
     suspend fun askAssistant(
         userText: String,
         recentHistory: List<ChatMessageItem>,
         openTasks: List<TaskItem>,
-        notes: List<NoteItem>
+        notes: List<NoteItem>,
+        apiKey: String
     ): AssistantPlan {
+        val key = apiKey.trim()
+        if (key.isEmpty()) {
+            throw GeminiApiException("برای شروع، کلید Gemini API را در تنظیمات وارد کنید.")
+        }
+
         val systemPrompt = buildSystemPrompt(openTasks, notes)
         val historyBlock = recentHistory.takeLast(8).joinToString("\n") { msg ->
             val label = if (msg.role == "assistant") "دستیار" else "کاربر"
@@ -195,22 +193,54 @@ class GeminiAssistantService {
             append(userText.trim())
         }
 
-        val jsonText = runWithFallback { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(content { text(composedPrompt) }).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+        val rawText = withContext(Dispatchers.IO) {
+            try {
+                callModel(primaryClient, PRIMARY_MODEL, key, composedPrompt)
+            } catch (e: IOException) {
+                Log.w(TAG, "Primary model network/timeout failure; falling back", e)
+                try {
+                    callModel(fallbackClient, FALLBACK_MODEL, key, composedPrompt)
+                } catch (fallbackError: IOException) {
+                    throw GeminiApiException("اتصال به هوش مصنوعی برقرار نشد. اینترنت گوشی را بررسی کنید.")
+                }
+            } catch (e: GeminiApiException) {
+                if (!e.transient) throw e
+                Log.w(TAG, "Primary model transient error; falling back", e)
+                try {
+                    callModel(fallbackClient, FALLBACK_MODEL, key, composedPrompt)
+                } catch (fallbackError: GeminiApiException) {
+                    if (!fallbackError.transient) throw fallbackError
+                    throw e
+                } catch (fallbackError: IOException) {
+                    throw e
                 }
             }
-            buffer.toString()
         }
 
-        if (jsonText.isBlank()) {
-            throw IllegalStateException("پاسخ خالی از هوش مصنوعی دریافت شد.")
+        return parsePlan(rawText)
+    }
+
+    private fun parsePlan(rawText: String): AssistantPlan {
+        val cleaned = rawText.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        val jsonCandidate = if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
+
+        val obj = try {
+            JSONObject(jsonCandidate)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse model JSON: ${cleaned.take(300)}", e)
+            // If the model answered with plain text, use it as the reply.
+            if (cleaned.isNotBlank() && !cleaned.startsWith("{")) {
+                return AssistantPlan(reply = cleaned.take(1500), actions = emptyList())
+            }
+            throw GeminiApiException("پاسخ هوش مصنوعی قابل خواندن نبود. دوباره تلاش کنید.")
         }
 
-        val obj = JSONObject(jsonText)
         val reply = obj.optString("reply", "").trim()
         val actionsArray = obj.optJSONArray("actions") ?: JSONArray()
         val actions = buildList {

@@ -1,90 +1,73 @@
 package com.example.data
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
 @Keep
-@IgnoreExtraProperties
 data class TaskItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val seqId: Long = 1L,
     val title: String = "",
     val dueIso: String = "",
     val done: Boolean = false,
     val reminded: Boolean = false,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class NoteItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val text: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class CalendarEventItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val title: String = "",
     val startIso: String = "",
     val endIso: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class ActivityLogItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val message: String = "",
     val dateKey: String = "",
     val timeLabel: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class ChatMessageItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val role: String = "user",
     val text: String = "",
     val actionSummaries: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class PendingEmailDraft(
-    val userId: String = "",
     val to: String = "",
     val subject: String = "",
     val body: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Long? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class UserPreferences(
-    val userId: String = "",
     val nextTaskId: Long = 1L,
     val reportHour: Long = 21L,
     val macroUrl: String = "",
     val dailyReportEnabled: Boolean = true,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val geminiApiKey: String = "",
+    val updatedAt: Long? = null
 )
 
 sealed interface UiState<out T> {
@@ -174,11 +157,11 @@ object TehranTime {
         return toPersianDigits(formatter.format(Date(millis)))
     }
 
-    fun formatTimestamp(timestamp: Timestamp?): String {
-        val date = timestamp?.toDate() ?: return "همین الان"
+    fun formatTimestamp(timestamp: Long?): String {
+        if (timestamp == null) return "همین الان"
         val formatter = SimpleDateFormat("HH:mm", Locale.US)
         formatter.timeZone = timeZone
-        return toPersianDigits(formatter.format(date))
+        return toPersianDigits(formatter.format(Date(timestamp)))
     }
 
     fun toPersianDigits(input: String): String {

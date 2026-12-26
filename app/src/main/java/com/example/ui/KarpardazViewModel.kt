@@ -1,7 +1,6 @@
 package com.example.ui
 
 import android.content.Context
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.assistant.GeminiAssistantService
@@ -19,7 +18,6 @@ import com.example.data.TaskItem
 import com.example.data.TehranTime
 import com.example.data.UiState
 import com.example.data.UserPreferences
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,8 +29,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-private const val TAG = "KarpardazVM"
-
 class KarpardazViewModel(
     private val appContext: Context,
     private val repository: KarpardazRepository,
@@ -43,83 +39,33 @@ class KarpardazViewModel(
 
     val tasksState: StateFlow<UiState<List<TaskItem>>> = repository.observeTasks()
         .map<List<TaskItem>, UiState<List<TaskItem>>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            emit(UiState.Error(rootError.message ?: "خطا در دریافت کارها"))
-        }
+        .catch { emit(UiState.Error("خطا در دریافت کارها")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val notesState: StateFlow<UiState<List<NoteItem>>> = repository.observeNotes()
         .map<List<NoteItem>, UiState<List<NoteItem>>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            emit(UiState.Error(rootError.message ?: "خطا در دریافت یادداشت‌ها"))
-        }
+        .catch { emit(UiState.Error("خطا در دریافت یادداشت‌ها")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val eventsState: StateFlow<UiState<List<CalendarEventItem>>> = repository.observeEvents()
         .map<List<CalendarEventItem>, UiState<List<CalendarEventItem>>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            emit(UiState.Error(rootError.message ?: "خطا در دریافت رویدادها"))
-        }
+        .catch { emit(UiState.Error("خطا در دریافت رویدادها")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val logsState: StateFlow<UiState<List<ActivityLogItem>>> = repository.observeLogs()
         .map<List<ActivityLogItem>, UiState<List<ActivityLogItem>>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            emit(UiState.Error(rootError.message ?: "خطا در دریافت گزارش فعالیت‌ها"))
-        }
+        .catch { emit(UiState.Error("خطا در دریافت گزارش فعالیت‌ها")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val messagesState: StateFlow<UiState<List<ChatMessageItem>>> = repository.observeMessages()
         .map<List<ChatMessageItem>, UiState<List<ChatMessageItem>>> { UiState.Success(it) }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            emit(UiState.Error(rootError.message ?: "خطا در دریافت گفتگوها"))
-        }
+        .catch { emit(UiState.Error("خطا در دریافت گفتگوها")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val pendingEmailState: StateFlow<PendingEmailDraft?> = repository.observePendingEmail()
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            Log.e(TAG, "Failed observing pending email", error)
-        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
     val preferencesState: StateFlow<UserPreferences> = repository.observePreferences()
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            Log.e(TAG, "Failed observing preferences", error)
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UserPreferences())
 
     private val _isSending = MutableStateFlow(false)
     val isSending: StateFlow<Boolean> = _isSending.asStateFlow()
@@ -165,11 +111,10 @@ class KarpardazViewModel(
         viewModelScope.launch {
             _isSending.value = true
             try {
-                repository.addMessage("user", text)
-
-                // Exact slash commands matching telegram_assistant_bot.gs
+                // Exact slash commands matching the assistant guide
                 when (text) {
                     "/start" -> {
+                        repository.addMessage("user", text)
                         repository.addMessage(
                             "assistant",
                             "سلام! من دستیار کارپرداز شما هستم. چه کاری انجام بدهم؟"
@@ -177,13 +122,22 @@ class KarpardazViewModel(
                         return@launch
                     }
                     "/report" -> {
+                        repository.addMessage("user", text)
                         val reportText = buildDailyReportText()
                         repository.addMessage("assistant", reportText, listOf("📊 گزارش روزانه"))
                         return@launch
                     }
                 }
 
-                // Pending email confirmation flow matching telegram_assistant_bot.gs
+                val apiKey = preferencesState.value.geminiApiKey.trim()
+                if (apiKey.isEmpty()) {
+                    _bannerError.value = "برای شروع، کلید Gemini API را در تب تنظیمات وارد و ذخیره کنید."
+                    return@launch
+                }
+
+                repository.addMessage("user", text)
+
+                // Pending email confirmation flow
                 val pending = pendingEmailState.value
                 if (pending != null) {
                     repository.clearPendingEmail()
@@ -199,16 +153,16 @@ class KarpardazViewModel(
                         return@launch
                     } else {
                         repository.addMessage("assistant", "ایمیل لغو شد.", listOf("✖️ ایمیل لغو شد"))
-                        // Continue processing the user's new message just like the bot!
+                        // Continue processing the user's new message.
                     }
                 }
 
-                // Ask Gemini via Firebase AI Logic with structured JSON output
                 val plan = aiService.askAssistant(
                     userText = text,
                     recentHistory = currentMessages(),
                     openTasks = currentTasks().filter { !it.done },
-                    notes = currentNotes()
+                    notes = currentNotes(),
+                    apiKey = apiKey
                 )
 
                 val summaries = mutableListOf<String>()
@@ -229,12 +183,10 @@ class KarpardazViewModel(
 
                 repository.addMessage("assistant", answer, summaries)
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Gemini timed out", e)
                 _bannerError.value = "زمان پاسخ‌گویی هوش مصنوعی به پایان رسید. لطفاً دوباره تلاش کنید."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed executing assistant command", e)
                 _bannerError.value = e.localizedMessage ?: "خطا در ارتباط با هوش مصنوعی Gemini."
             } finally {
                 _isSending.value = false
@@ -448,12 +400,13 @@ class KarpardazViewModel(
         }
     }
 
-    fun saveSettings(reportHour: Int, macroUrl: String, dailyReportEnabled: Boolean) {
+    fun saveSettings(reportHour: Int, macroUrl: String, dailyReportEnabled: Boolean, geminiApiKey: String) {
         viewModelScope.launch {
             repository.savePreferences(
                 reportHour = reportHour,
                 macroUrl = macroUrl,
                 dailyReportEnabled = dailyReportEnabled,
+                geminiApiKey = geminiApiKey,
                 currentNextTaskId = preferencesState.value.nextTaskId
             ).fold(
                 onSuccess = {
@@ -461,7 +414,11 @@ class KarpardazViewModel(
                         _needNotificationPermission.value = true
                     }
                     ReminderScheduler.scheduleDailyReport(appContext, reportHour, dailyReportEnabled)
-                    _toastMessage.value = "تنظیمات ذخیره شد."
+                    _toastMessage.value = if (geminiApiKey.trim().isEmpty()) {
+                        "تنظیمات ذخیره شد. برای استفاده از دستیار کلید Gemini API لازم است."
+                    } else {
+                        "تنظیمات ذخیره شد."
+                    }
                 },
                 onFailure = {
                     _bannerError.value = it.localizedMessage ?: "خطا در ذخیره تنظیمات"
